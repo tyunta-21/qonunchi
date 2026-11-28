@@ -11,9 +11,10 @@
   refuse_ok — на вопрос-ловушку (expect=no_answer) бот отказался;
   false_no  — бот отказался, хотя ответ в базе есть (expect=answer);
   leak      — в тексте ответа служебные слова «kontekst/context».
-Таблица с ответами пишется в --out, её удобно просмотреть глазами.
+Таблица с ответами пишется в --out, её удобно просмотреть глазами. Колонка contexts (JSON: найденные куски с текстом,
+по которым писался ответ) нужна для метрик faithfulness / relevancy / context precision: judge_eval.py --rag.
 """
-import argparse, csv, os, re, sys, time
+import argparse, csv, json, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import rag_api, llm  # noqa: E402
@@ -33,7 +34,8 @@ def main():
     stat = dict(n=0, answered=0, cite=0, doc_ok=0, art_ok=0, gold_n=0, meta_ok=0, meta_n=0, refuse_ok=0, trap_n=0,
                 false_no=0, ans_n=0, leak=0, tin=0, tout=0)
     out = csv.writer(open(a.out, "w", encoding="utf-8", newline=""))
-    out.writerow(["id", "question", "no_answer", "answer", "cited", "doc_ok", "art_ok", "meta_ok"])
+    out.writerow(["id", "question", "no_answer", "answer", "cited", "doc_ok", "art_ok", "meta_ok", "expect",
+                  "contexts"])
     t0 = time.time()
     for r in rows:
         res = rag_api.answer_item({"id": r["id"], "question": r["question"]}, {"top_k": 5, "temperature": 0, "seed": 42})
@@ -61,7 +63,10 @@ def main():
         if r["expect"] == "no_answer":
             stat["trap_n"] += 1; stat["refuse_ok"] += no
         stat["leak"] += bool(re.search(r"kontekst|context", ans, re.I))
-        out.writerow([r["id"], r["question"], int(no), ans, " ".join(f"{d}#{x}" for d, x in cited), doc_ok, art_ok, meta_ok])
+        ctx = [{"rank": c["rank"], "doc": c["doc_id"], "article": c.get("article"), "title": c.get("doc_title"),
+                "used": c.get("used_in_answer", False), "text": (c.get("text") or "")[: rag_api.MAX_CTX_CHARS]} for c in res.get("contexts") or []]
+        out.writerow([r["id"], r["question"], int(no), ans, " ".join(f"{d}#{x}" for d, x in cited), doc_ok, art_ok, meta_ok,
+                      r.get("expect", ""), json.dumps(ctx, ensure_ascii=False)])
         print(r["id"], "NO" if no else "ok", ans[:90].replace("\n", " "), flush=True)
     p = lambda x, n: f"{100 * x / n:.1f}%" if n else "-"
     print(f"\nвопросов {stat['n']} за {time.time() - t0:.0f} с")
