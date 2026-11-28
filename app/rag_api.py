@@ -15,7 +15,7 @@ from . import db, semantic, llm
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.13"
+PIPELINE_VERSION = "0.3.14"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -692,10 +692,23 @@ Answer ONLY from the numbered contexts (articles from lex.uz). Rules:
 - If contexts give different values for the same amount or term (e.g. BHM in several decrees), give the value from
   the latest document and say from which date it applies; for BHM/БРВ add that its amount is changed
   periodically by a decree.
+- Completeness. Keep every condition, exception and special case that the context attaches to the rule, e.g.
+  "... va ish staji kamida 25 yil boʻlgan taqdirda", "agar ...", "bundan ... mustasno", or a separate rule for a
+  sub-category (another level of body, "tumanga boʻysunuvchi shahar", another group of people). Never cut a rule to
+  its first half: if the age is given together with a required staj or deadline, give both.
+  For a question about a procedure (how / where to appeal, apply, register, how a winner is chosen) give what the
+  contexts say about: who decides, the deadline, the document that records the result (qaror, bayonnoma) and the
+  next step if one disagrees (e.g. appeal to court and its term).
+  For a yes/no question about a duty, state the duty explicitly and the consequence of not fulfilling it if a
+  context states it (e.g. an unregistered act has no legal effect).
+  For "X kim?" / "X nima?" give the definition, then how X is appointed or formed, its term and main powers if the
+  contexts give them. If the answer is a list kept in an annex that is not among the contexts, say where the list is
+  and name the items the contexts do mention.
+  Use only facts from the contexts for this; do not add anything from memory.
 - Never mention "contexts", "kontekst" or their numbers in words; refer to sources only with [n].
 - Write the answer in: {lang_name}. Structure: first one sentence that answers the question directly (for a
   yes/no question start with "Ha" / "Yoʻq" / "Да" / "Нет"); then the key conditions, terms, numbers or list items
-  from the contexts (up to 5 short sentences or a short list); name the law or code the rule comes from (its title,
+  from the contexts (up to 7 short sentences or a short list; read all contexts, not only the first); name the law or code the rule comes from (its title,
   and number if the context header gives it). If the question has several parts (e.g. "when adopted AND when entered
   into force"), answer every part, each with its citation.
 - "confidence": number 0..1 - how sure you are the answer is fully supported.
