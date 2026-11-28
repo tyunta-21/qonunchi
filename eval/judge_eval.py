@@ -132,6 +132,7 @@ def rag_judge(question, answer, refused, ctxs):
 def run_rag(a):
     global MODEL
     MODEL = os.environ.get("JUDGE_MODEL", "gpt-4.1-mini")   # по умолчанию mini: ~5k токенов на вопрос
+    csv.field_size_limit(sys.maxsize)   # колонка contexts бывает больше 128 КБ
     ours = list(csv.DictReader(open(a.answers, encoding="utf-8")))
     if not ours or "contexts" not in ours[0]:
         raise SystemExit("В CSV нет колонки contexts: перезапустите eval/answer_eval.py новой версии")

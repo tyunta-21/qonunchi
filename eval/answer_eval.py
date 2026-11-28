@@ -64,7 +64,7 @@ def main():
             stat["trap_n"] += 1; stat["refuse_ok"] += no
         stat["leak"] += bool(re.search(r"kontekst|context", ans, re.I))
         ctx = [{"rank": c["rank"], "doc": c["doc_id"], "article": c.get("article"), "title": c.get("doc_title"),
-                "used": c.get("used_in_answer", False), "text": c.get("text", "")} for c in res.get("contexts") or []]
+                "used": c.get("used_in_answer", False), "text": (c.get("text") or "")[: rag_api.MAX_CTX_CHARS]} for c in res.get("contexts") or []]
         out.writerow([r["id"], r["question"], int(no), ans, " ".join(f"{d}#{x}" for d, x in cited), doc_ok, art_ok, meta_ok,
                       r.get("expect", ""), json.dumps(ctx, ensure_ascii=False)])
         print(r["id"], "NO" if no else "ok", ans[:90].replace("\n", " "), flush=True)

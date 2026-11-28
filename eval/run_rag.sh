@@ -20,7 +20,7 @@ echo "ветка $BR, версия $V, модель $M, лог $LOG"
 OPENAI_MODEL=$M OPENAI_KW_MODEL=gpt-4.1-mini $PY eval/answer_eval.py eval/lex100_answers.csv $LIMIT --out $A > $LOG 2>&1
 tail -9 $LOG
 echo; echo "== метрики RAG (судья ${JUDGE_MODEL:-gpt-4.1-mini})"
-$PY eval/judge_eval.py $A --rag >> $LOG 2>&1; tail -6 $LOG
+$PY eval/judge_eval.py $A --rag >> $LOG 2>&1 || { echo "ОШИБКА метрик:"; tail -5 $LOG; exit 1; }; tail -6 $LOG
 if [ "$MODE" = "full" ]; then
   echo; echo "== обычный судья (верно/частично)"
   REUSE=$(ls $R/*_judged_gpt-4.1-mini.csv 2>/dev/null | tr '\n' ' ')
