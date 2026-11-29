@@ -24,10 +24,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("testset"); ap.add_argument("--out", default=os.path.join("eval", "runs", "answers.csv"))
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--ids", default="", help="только эти id через запятую (проба)")
     a = ap.parse_args()
     if llm.PROVIDER == "mock":
         raise SystemExit("Нужен ключ ИИ в .env (OPENAI_API_KEY или ANTHROPIC_API_KEY): без него ответы не пишутся.")
     rows = list(csv.DictReader(open(a.testset, encoding="utf-8")))
+    if a.ids:
+        keep = set(a.ids.split(","))
+        rows = [r for r in rows if r["id"] in keep]
     if a.limit:
         rows = rows[: a.limit]
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)

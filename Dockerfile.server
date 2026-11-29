@@ -8,7 +8,9 @@ ARG REL=https://github.com/tyunta-21/qonunchi/releases/download/db-v1
 COPY fetch_data.py .
 RUN python fetch_data.py "$REL" data
 COPY app app
-COPY build_db.py .
+COPY build_db.py build_passages.py ./
+# отрывки длинных постановлений для поиска (~140 МБ, ~1 мин); без них сайт работает как раньше
+RUN python build_passages.py data/laws.db || echo "отрывки не построены"
 # модель смыслового поиска (~120 МБ) скачиваем при сборке, чтобы первый вопрос не ждал
 ENV EMB_CACHE=/app/.emb_cache
 RUN python -c "from app import semantic; semantic.model(); print('модель готова')" || echo "модель не скачалась: смысловой поиск будет выключен"
