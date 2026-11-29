@@ -192,3 +192,5 @@ toʻlganda va ish stajlari kamida 25 yil», в ответе только воз�
 - sub'ekt/ob'ekt в вопросе ищется как subyekt/obyekt.
 Офлайн (SEMANTIC=0): Hit@5 86.5 = 86.5, Recall@5 79.0 → 79.5, Precision@5 45.8 → 46.1, MRR 0.718 → 0.720.
 На Mac `eval/run_rag.sh` сам строит passages.db при первом запуске; на сервере его строит Dockerfile.server.
+Прогон на Mac 29.11 (gpt-5.4-mini, судья gpt-4.1-mini): верно 87, частично 12, неверно 1, балл 93.0 (0.3.14: 86 / 92.0;
+0.3.13: 86 / 92.5); документ 95.5%, статья 89.9% (было 88.8), лишние отказы 2.2%, ловушки 100%, faithfulness 0.987.
