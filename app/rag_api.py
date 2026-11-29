@@ -11,11 +11,11 @@ from collections import defaultdict, deque
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from . import db, semantic, llm
+from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.14"
+PIPELINE_VERSION = "0.3.15"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -552,6 +552,44 @@ def expand(q):
 
 
 SECTION_BOOST = 0.08
+PAS_K = 10            # сколько отрывков длинных документов берём в кандидаты (passages.db)
+PAS_WEIGHT = 0.8      # балл поиска лучшего отрывка относительно лучшей статьи
+PAS_PENALTY = 0.1     # отрывок постановления выигрывает у статьи закона, только если заметно лучше подходит
+
+
+def _passage_row(r, start, end):
+    """Копия длинного куска, где текст заменён найденным отрывком с соседними абзацами."""
+    d = dict(r)
+    d["text"] = passages.window(r["text"] or "", start, end)
+    d["parts"] = None    # части исходного куска к отрывку не относятся
+    d["_passage"] = True
+    return d
+
+
+def _best_window(r, ts):
+    """Для статьи длиннее MAX_CTX_CHARS: кусок по абзацам, где больше всего слов вопроса (вместо первых знаков)."""
+    text = r["text"] or ""
+    if len(text) <= MAX_CTX_CHARS or not ts:
+        return r
+    paras, pos = [], 0
+    for p in text.split("\n"):
+        paras.append((pos, pos + len(p), norm(p))); pos += len(p) + 1
+    best, best_sc = None, -1.0
+    for i in range(len(paras)):
+        j, sc, seen = i, 0.0, set()
+        while j < len(paras) and paras[j][1] - paras[i][0] <= MAX_CTX_CHARS - 300:
+            seen |= {w for w in ts if w in paras[j][2]}
+            j += 1
+        sc = len(seen) - 0.001 * i          # при равенстве — более раннее начало
+        if j > i and sc > best_sc:
+            best, best_sc = (paras[i][0], paras[j - 1][1]), sc
+    first = {w for w in ts if w in norm(text[:MAX_CTX_CHARS])}
+    if not best or best[0] == 0 or best_sc <= len(first):
+        return r
+    d = dict(r)
+    d["text"] = passages.window(text, best[0], best[1], MAX_CTX_CHARS - 200)
+    d["parts"] = None
+    return d
 W_COV, W_HP, W_RS = 0.35, 0.25, 0.4   # вес: покрытие слов вопроса, точность заголовка, балл BM25
 
 
@@ -627,6 +665,21 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
             prev = cands.get(r["id"])
             if not prev or s * weight > prev[1]:
                 cands[r["id"]] = (r, round(min(1.0, s * weight), 4))
+    # отрывки длинных постановлений и указов: в общем поиске такие куски почти не находятся
+    for q, weight in ((rewritten, 1.0), (question, 0.9)):
+        hits = passages.search(q, lang, PAS_K) if q else []
+        if not hits:
+            continue
+        best = hits[0][3] or 1.0
+        rows = {r["id"]: r for r in db.articles_by_ids([h[0] for h in hits])}
+        for aid, start, end, s in hits:
+            r = rows.get(aid)
+            if r is None or not r["active"] or (as_of and (_iso(r["date"]) or "0000") > as_of):
+                continue
+            rs = round(min(1.0, PAS_WEIGHT * weight * s / best), 4)
+            prev = cands.get(aid)
+            if not prev or len(prev[0]["text"] or "") > passages.SPAN + 100 or rs > prev[1]:
+                cands[aid] = (_passage_row(r, start, end), max(rs, prev[1] if prev else 0.0))
     t_new, t_orig = terms(rewritten or ""), terms(question)
     nq = norm(question)
     topics = [norm(rep) for _, rep in EXPAND if norm(rep) in nq and len(rep) > 12]
@@ -644,6 +697,8 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
         if topics and "chapter" in r.keys() and any(t in norm(r["chapter"] or "") for t in topics):
             sc += SECTION_BOOST   # раздел кодекса совпадает с темой (напр. «Qoʻshilgan qiymat soligʻi»)
         sc += intro.get(r["id"], 0.0) + sem_bonus.get(r["id"], 0.0)
+        if isinstance(r, dict) and r.get("_passage") and not r["article"]:   # кусок без номера статьи
+            sc -= PAS_PENALTY
         if len(r["text"] or "") < 700 and _BOILER.search(r["text"] or ""):
             sc -= BOILER_PENALTY
         if r["form"] in ("Кодекс", "Конституция"):
@@ -654,7 +709,8 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
             sc -= 0.025
         scored.append((round(sc, 4), rs, r))
     scored.sort(key=lambda x: (-x[0], -x[1], x[2]["id"]))   # детерминированный порядок
-    return scored[:k], len(cands)
+    ts_win = list(dict.fromkeys(t_new + t_orig))
+    return [(sc, rs, _best_window(r, ts_win)) for sc, rs, r in scored[:k]], len(cands)
 
 
 # ---------------------------------------------------------------- модель

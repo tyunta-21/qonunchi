@@ -10,6 +10,10 @@ kora boyicha haqida qayerda hali hozir hozirgi eski amaldami amaldagi kuchini yo
 """.split())
 
 
+# sub'ekt / ob'ekt пишут и без «y»; в текстах lex.uz — subyekt / obyekt
+_SPELL = {"subekt": "subyekt", "obektl": "obyektl", "obekti": "obyekti", "obektn": "obyektn", "obektg": "obyektg"}
+
+
 def norm(text: str) -> str:
     """Нижний регистр, убираем апострофы (oʻzbek -> ozbek), ё -> е."""
     return (text or "").lower().translate(_APOS).replace("ё", "е")
@@ -20,6 +24,7 @@ def terms(query: str, limit: int = 12):
     for w in _WORD.findall(norm(query)):
         if w in STOP or len(w) < 2:
             continue
+        w = _SPELL.get(w[:6], w[:6]) + w[6:] if w[:6] in _SPELL else w
         if w.isdigit():
             out.append(w)
             continue

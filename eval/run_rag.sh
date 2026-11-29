@@ -3,11 +3,11 @@
 #   bash eval/run_rag.sh test   — 5 вопросов: бот + метрики (~50k mini-токенов)
 #   bash eval/run_rag.sh probe  — вопросы из IDS (по умолчанию 15): бот + метрики + судья (~0.15M mini-токенов)
 #   bash eval/run_rag.sh full   — 100 вопросов: бот (~0.55M), метрики (~0.5M), обычный судья с --reuse
-# Ветка: BRANCH=main bash eval/run_rag.sh full (по умолчанию complete-answers). Логи в ~/Downloads/qonunchi/logs/.
+# Ветка: BRANCH=main bash eval/run_rag.sh full (по умолчанию long-docs). Логи в ~/Downloads/qonunchi/logs/.
 set -e
 MODE=${1:-test}; Q=~/Downloads/qonunchi; R=$Q/eval/runs; B=/tmp/qbranch; M=${OPENAI_MODEL:-gpt-5.4-mini}
-BR=${BRANCH:-complete-answers}
-IDS=${IDS:-11,13,19,28,55,60,68,79,90,35,3,22,41,73,86}
+BR=${BRANCH:-long-docs}
+IDS=${IDS:-11,35,54,55,68,26,29,65,85,89,100,13,60,47,92}
 mkdir -p $R $Q/logs
 if [ ! -d $B/.git ]; then
   git clone -q https://github.com/tyunta-21/qonunchi.git $B
@@ -15,6 +15,7 @@ if [ ! -d $B/.git ]; then
 fi
 cd $B; git fetch -q origin $BR && git checkout -q FETCH_HEAD
 cp $Q/eval/lex100_graded.csv eval/ 2>/dev/null || true
+[ -f $Q/data/passages.db ] || { echo "строю индекс отрывков data/passages.db (1–3 мин)…"; .venv/bin/python build_passages.py data/laws.db | tail -1; }
 V=$(grep -m1 PIPELINE_VERSION app/rag_api.py | cut -d'"' -f2); PY=.venv/bin/python
 LIMIT=""; SUF="_rag"
 [ "$MODE" = "test" ] && { LIMIT="--limit 5"; SUF="_rag_test"; }
