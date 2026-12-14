@@ -8,3 +8,6 @@ eval/runs/
 *.zip
 data/emb_*.npy
 eval/lex100_graded.csv
+mlflow.db
+mlartifacts/
+mlruns/
