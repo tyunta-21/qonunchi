@@ -11,8 +11,12 @@
 """
 import os, sqlite3, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from app.textnorm import norm  # noqa: E402  тот же вид текста, что в art_fts: без апострофов (roʻyxat -> royxat)
+
 LONG = 6000       # куски длиннее этого делятся на отрывки
 PASSAGE = 1000    # примерный размер отрывка, знаков
+FORMAT = "2"      # 2: текст в индексе без апострофов, как в art_fts (в 1 слова roʻyxat, maʼlumot не находились)
 
 
 def split(text, size=PASSAGE):
@@ -47,7 +51,9 @@ def main(db_path):
         PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
         CREATE TABLE passages(id INTEGER PRIMARY KEY, art_id INTEGER, lang TEXT, start INTEGER, end INTEGER);
         CREATE VIRTUAL TABLE pas_fts USING fts5(text, title, content='', tokenize='unicode61 remove_diacritics 2');
+        CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
     """)
+    dst.execute("INSERT INTO meta VALUES ('format', ?)", (FORMAT,))
     t0, n_art, n_pas = time.time(), 0, 0
     rows = src.execute("SELECT a.id, a.lang, a.text, d.title FROM articles a JOIN docs d ON d.key=a.key AND d.lang=a.lang "
                        "WHERE d.active=1 AND NOT d.amending AND d.title NOT LIKE '%oʻzgartish%' AND length(a.text)>?", (LONG,))
@@ -56,7 +62,7 @@ def main(db_path):
         for s, e in split(text):
             n_pas += 1
             dst.execute("INSERT INTO passages VALUES (?,?,?,?,?)", (n_pas, aid, lang, s, e))
-            dst.execute("INSERT INTO pas_fts(rowid, text, title) VALUES (?,?,?)", (n_pas, text[s:e], title or ""))
+            dst.execute("INSERT INTO pas_fts(rowid, text, title) VALUES (?,?,?)", (n_pas, norm(text[s:e]), norm(title or "")))
         if n_art % 500 == 0:
             dst.commit(); print(f"  {n_art} кусков, {n_pas} отрывков, {time.time() - t0:.0f} с", flush=True)
     dst.execute("CREATE INDEX pas_art ON passages(art_id)")

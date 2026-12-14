@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.15"
+PIPELINE_VERSION = "0.3.16"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -590,6 +590,69 @@ def _best_window(r, ts):
     d["text"] = passages.window(text, best[0], best[1], MAX_CTX_CHARS - 200)
     d["parts"] = None
     return d
+# Приложения («ushbu Qonunning 1-ilovasida koʻrsatilgan …») в базе приклеены к последней статье закона: таблица
+# за таблицей после её текста. Сама последняя статья («kuchga kirishi») в поиск не попадает, поэтому модель видела
+# только ссылку на приложение без списка. Приложение N = N-я таблица (строка с «T/r» или «№»); берём его, только
+# если число таблиц совпадает с наибольшим номером приложения в ссылках закона, иначе границы ненадёжны.
+_ANNEX_REF = re.compile(r"ushbu (?:qonun|kodeks)\w*\s+((?:\d+\s*(?:,|va)\s*)*\d+)\s*-\s*ilova"
+                        r"|приложени\w*\s+(?:№\s*)?((?:\d+\s*(?:,|и)\s*)*\d+)\s+к настоящему (?:закону|кодексу)", re.I)
+_TABLE_START = re.compile(r"\n(?:T/r|№)")
+ANNEX_MAX = 2          # сколько приложений добавить к контекстам
+_annex_cache = {}
+
+
+def _annex_nums(text):
+    return [int(n) for m in _ANNEX_REF.finditer(text or "") for n in re.findall(r"\d+", m.group(1) or m.group(2))]
+
+
+def _annexes(key, lang):
+    """(id последней статьи, [начало таблицы 1, 2, …]) или None, если приложения не выделить надёжно."""
+    if (key, lang) not in _annex_cache:
+        arts = db.articles(key, lang)
+        res = None
+        if arts:
+            last = arts[-1]
+            starts = [m.start() + 1 for m in _TABLE_START.finditer(last["text"] or "")]
+            top = max((n for a in arts for n in _annex_nums(a["text"])), default=0)
+            if top and len(starts) == top:
+                res = (last["id"], starts)
+        _annex_cache[(key, lang)] = res
+    return _annex_cache[(key, lang)]
+
+
+def _annex_row(r, n, starts):
+    d = dict(r)
+    text = r["text"] or ""
+    d["text"] = text[starts[n - 1]:starts[n] if n < len(starts) else len(text)].strip()
+    d["heading"] = f"Приложение № {n}" if d.get("lang") == "ru" else f"{n}-ilova"
+    d["parts"] = None
+    d["_annex"] = n
+    if d.get("chunk_id"):
+        d["chunk_id"] += f"-ilova-{n}"
+    return d
+
+
+def _add_annexes(top, lang, n_ctx):
+    """Вставляет приложение сразу после статьи, которая на него ссылается; общее число контекстов не меняется."""
+    have = {(r["key"], r.get("_annex") if isinstance(r, dict) else None) for _, _, r in top}
+    i, added = 0, 0
+    while i < min(len(top), n_ctx) and added < ANNEX_MAX:
+        sc, rs, r = top[i]
+        for n in dict.fromkeys(_annex_nums(r["text"])):
+            if added >= ANNEX_MAX or (r["key"], n) in have:
+                continue
+            ax = _annexes(r["key"], lang)
+            if not ax or n > len(ax[1]):
+                continue
+            row = db.articles_by_ids([ax[0]])
+            if not row:
+                continue
+            top.insert(i + 1, (sc - 0.001, rs, _annex_row(row[0], n, ax[1])))
+            have.add((r["key"], n)); added += 1; i += 1
+        i += 1
+    return top[:max(n_ctx, len(top) - added)]
+
+
 W_COV, W_HP, W_RS = 0.35, 0.25, 0.4   # вес: покрытие слов вопроса, точность заголовка, балл BM25
 
 
@@ -710,7 +773,10 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
         scored.append((round(sc, 4), rs, r))
     scored.sort(key=lambda x: (-x[0], -x[1], x[2]["id"]))   # детерминированный порядок
     ts_win = list(dict.fromkeys(t_new + t_orig))
-    return [(sc, rs, _best_window(r, ts_win)) for sc, rs, r in scored[:k]], len(cands)
+    top = [(sc, rs, _best_window(r, ts_win)) for sc, rs, r in scored[:k]]
+    top = [(sc, rs, _best_window(r, ts_win) if isinstance(r, dict) and r.get("_annex") else r)
+           for sc, rs, r in _add_annexes(top, lang, min(k, GEN_CONTEXTS))]
+    return top[:k], len(cands)
 
 
 # ---------------------------------------------------------------- модель
@@ -727,7 +793,10 @@ Answer ONLY from the numbered contexts (articles from lex.uz). Rules:
 - Answer only when a context directly answers THIS question. A context about another body, another category of
   people or another procedure (e.g. notaries instead of Karakalpakstan, pensions instead of citizens' appeals) is not
   an answer: then set "no_answer": true. But if a context states the rule in other words, or answers the question
-  in part, answer from it instead of refusing.
+  in part, answer from it instead of refusing. A rule for a wider group that includes the one asked about is an
+  answer too (a rule for "jismoniy va yuridik shaxslar" covers investors and entrepreneurs; a power of "hokim" or
+  "mahalliy davlat hokimiyati organlari" covers a viloyat or tuman hokim): give that rule with its conditions and
+  say that the law does not name the narrower group separately.
 - The law often uses other words than the question: "ketma-ket" = "surunkasiga", "ishdan boʻshatish" = "mehnat
   shartnomasini bekor qilish", "tuman hokimi" = "tuman va shaharlarning hokimlari". Read every context to the end:
   the rule is often in a later sentence or a numbered item.
@@ -776,7 +845,10 @@ RETRY_NOTE = ("\n\nA first draft refused this question. Read every context to th
               "states a rule on the subject of the question - in other words, or only part of the answer - answer "
               "from it with citations and say in one sentence which part the sources do not cover. Keep \"no_answer\": "
               "true only if no context is about the subject at all, or the question asks about a specific law, "
-              "article number, country or document that is not among the contexts.")
+              "article number, country or document that is not among the contexts. A rule for a wider group that "
+              "includes the one asked about answers the question. If the exact number (term, amount) is not in the "
+              "contexts but a context sets the procedure, give what it says (who does it, how, what can be appealed "
+              "and where) and say that the exact number is not in the found sources.")
 _FOREIGN = re.compile(r"\b(rossiya|rossiy|qozog|qirgʻiz|qirg'iz|tojik|turkman|amerika|aqsh|xitoy|germaniya|fransiya|"
                       r"росси|казах|кыргыз|киргиз|таджик|туркмен|сша|америк|китай|герман|франц)", re.I)
 
