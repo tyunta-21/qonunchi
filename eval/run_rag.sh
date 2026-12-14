@@ -17,7 +17,8 @@ if [ ! -d $B/.git ]; then
 fi
 cd $B; git fetch -q origin $BR && git checkout -q FETCH_HEAD
 cp $Q/eval/lex100_graded.csv eval/ 2>/dev/null || true
-[ -f $Q/data/passages.db ] || { echo "строю индекс отрывков data/passages.db (1–3 мин)…"; .venv/bin/python build_passages.py data/laws.db | tail -1; }
+PF=$(.venv/bin/python -c "import sqlite3;print(sqlite3.connect('data/passages.db').execute(\"select v from meta where k='format'\").fetchone()[0])" 2>/dev/null || echo 0)
+[ "$PF" = "$(grep -m1 '^FORMAT' build_passages.py | cut -d'"' -f2)" ] || { echo "строю индекс отрывков data/passages.db (1–3 мин)…"; .venv/bin/python build_passages.py data/laws.db | tail -1; }
 V=$(grep -m1 PIPELINE_VERSION app/rag_api.py | cut -d'"' -f2); PY=.venv/bin/python
 LIMIT=""; SUF="_rag"
 [ "$MODE" = "test" ] && { LIMIT="--limit 5"; SUF="_rag_test"; }
