@@ -4,6 +4,8 @@
 #   bash eval/run_rag.sh probe  — вопросы из IDS (по умолчанию 15): бот + метрики + судья (~0.15M mini-токенов)
 #   bash eval/run_rag.sh full   — 100 вопросов: бот (~0.55M), метрики (~0.5M), обычный судья с --reuse
 # Ветка: BRANCH=main bash eval/run_rag.sh full (по умолчанию long-docs). Логи в ~/Downloads/qonunchi/logs/.
+# Итог прогона пишется в MLflow (~/Downloads/qonunchi/mlflow.db), если стоит mlflow: .venv/bin/pip install -r requirements-eval.txt
+# Посмотреть: cd ~/Downloads/qonunchi && .venv/bin/mlflow ui --backend-store-uri sqlite:///mlflow.db. Заметка: NOTE="что меняли".
 set -e
 MODE=${1:-test}; Q=~/Downloads/qonunchi; R=$Q/eval/runs; B=/tmp/qbranch; M=${OPENAI_MODEL:-gpt-5.4-mini}
 BR=${BRANCH:-long-docs}
@@ -32,4 +34,9 @@ if [ "$MODE" != "test" ]; then
   JUDGE_MODEL=gpt-4.1-mini $PY eval/judge_eval.py $A --out ${A%.csv}_judged_gpt-4.1-mini.csv --reuse $REUSE >> $LOG 2>&1
   tail -9 $LOG | grep -v таблица
 fi
+J=${A%.csv}_judged_gpt-4.1-mini.csv; [ "$MODE" = "test" ] && J=""
+echo; echo "== MLflow"
+QONUNCHI_MLFLOW_DIR=$Q OPENAI_MODEL=$M OPENAI_KW_MODEL=gpt-4.1-mini JUDGE_MODEL=${JUDGE_MODEL:-gpt-4.1-mini} \
+  $PY eval/track.py --answers $A --rag ${A%.csv}_rag.csv ${J:+--judged $J} --mode $MODE --note "${NOTE:-}" \
+  2>>$LOG | tail -1 || echo "MLflow: не записано (см. лог)"
 echo; echo "ГОТОВО ($MODE)"

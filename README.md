@@ -90,3 +90,19 @@ python eval/run_eval.py eval/sample_testset.csv --url http://localhost:8000 --ke
 - `app/rag_api.py` — RAG API /v1, `app/translit.py` — определение языка и кириллица → латиница.
 - `eval/run_eval.py` — прогон тестового набора и метрики.
 - Ограничение: `CHAT_LIMIT_PER_HOUR` вопросов в час с одного адреса.
+
+## Учёт прогонов оценки в MLflow
+
+Каждый прогон оценки (версия конвейера, модели, настройки поиска, балл судьи, верная статья, лишние отказы,
+faithfulness, Hit@5…) можно сохранять в MLflow, чтобы сравнивать версии в одной таблице, а не вести их руками.
+Всё локально: файл `mlflow.db` и папка `mlartifacts/` (в git не попадают), сервер и токены ИИ не нужны.
+
+```
+pip install -r requirements-eval.txt
+python eval/track.py --answers eval/runs/answers.csv --judged eval/runs/answers_judged.csv \
+    --rag eval/runs/answers_rag.csv --mode full --note "что меняли"
+python eval/track.py --retrieval eval/lex100_retrieval.csv --note "поиск"   # только поиск, без ключа
+mlflow ui --backend-store-uri sqlite:///mlflow.db                            # http://127.0.0.1:5000
+```
+
+`eval/run_rag.sh` записывает итог в MLflow сам, если mlflow установлен.
