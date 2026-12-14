@@ -1,20 +1,24 @@
 #!/bin/bash
-# Метрики faithfulness / answer relevancy / context precision на LEX_100 (Mac, ключ в ~/Downloads/qonunchi/.env).
+# Метрики faithfulness / answer relevancy / context precision на LEX_100 (Mac, ключ в ~/Projects/qonunchi/.env).
 #   bash eval/run_rag.sh test   — 5 вопросов: бот + метрики (~50k mini-токенов)
 #   bash eval/run_rag.sh probe  — вопросы из IDS (по умолчанию 15): бот + метрики + судья (~0.15M mini-токенов)
 #   bash eval/run_rag.sh full   — 100 вопросов: бот (~0.55M), метрики (~0.5M), обычный судья с --reuse
-# Ветка: BRANCH=main bash eval/run_rag.sh full (по умолчанию long-docs). Логи в ~/Downloads/qonunchi/logs/.
-# Итог прогона пишется в MLflow (~/Downloads/qonunchi/mlflow.db), если стоит mlflow: .venv/bin/pip install -r requirements-eval.txt
-# Посмотреть: cd ~/Downloads/qonunchi && .venv/bin/mlflow ui --backend-store-uri sqlite:///mlflow.db. Заметка: NOTE="что меняли".
+# Ветка: BRANCH=main bash eval/run_rag.sh full (по умолчанию long-docs). Логи в $QDIR/logs/.
+# Папка с data/.env/.venv: QDIR (по умолчанию ~/Projects/qonunchi, если её нет — ~/Downloads/qonunchi).
+# Итог прогона пишется в MLflow ($QDIR/mlflow.db), если стоит mlflow: .venv/bin/pip install -r requirements-eval.txt
+# Посмотреть: cd ~/Projects/qonunchi && .venv/bin/mlflow ui --backend-store-uri sqlite:///mlflow.db. Заметка: NOTE="что меняли".
 set -e
-MODE=${1:-test}; Q=~/Downloads/qonunchi; R=$Q/eval/runs; B=/tmp/qbranch; M=${OPENAI_MODEL:-gpt-5.4-mini}
+Q=${QDIR:-$HOME/Projects/qonunchi}; [ -d "$Q/data" ] || [ -n "$QDIR" ] || Q=$HOME/Downloads/qonunchi
+[ -d "$Q/data" ] && [ -e "$Q/.env" ] || { echo "нет $Q/data или $Q/.env: задайте QDIR=папка_с_данными"; exit 1; }
+MODE=${1:-test}; R=$Q/eval/runs; B=/tmp/qbranch; M=${OPENAI_MODEL:-gpt-5.4-mini}
 BR=${BRANCH:-long-docs}
-IDS=${IDS:-11,35,54,55,68,26,29,65,85,89,100,13,60,47,92}
+IDS=${IDS:-49,54,35,23,46,59,78,90,91,92,97,100,55,60,11}
 mkdir -p $R $Q/logs
 if [ ! -d $B/.git ]; then
   git clone -q https://github.com/tyunta-21/qonunchi.git $B
-  rm -rf $B/data; ln -s $Q/data $B/data; ln -s $Q/.env $B/.env; ln -s $Q/.venv $B/.venv
 fi
+# ссылки на данные: старый /tmp/qbranch мог смотреть в другую папку (~/Downloads) — перенаправляем на $Q
+[ "$(readlink $B/data)" = "$Q/data" ] || { rm -rf $B/data $B/.env $B/.venv; ln -s $Q/data $B/data; ln -s $Q/.env $B/.env; ln -s $Q/.venv $B/.venv; }
 cd $B; git fetch -q origin $BR && git checkout -q FETCH_HEAD
 cp $Q/eval/lex100_graded.csv eval/ 2>/dev/null || true
 PF=$(.venv/bin/python -c "import sqlite3;print(sqlite3.connect('data/passages.db').execute(\"select v from meta where k='format'\").fetchone()[0])" 2>/dev/null || echo 0)

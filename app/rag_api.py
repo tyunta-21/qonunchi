@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.16"
+PIPELINE_VERSION = "0.3.17"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -798,7 +798,8 @@ Answer ONLY from the numbered contexts (articles from lex.uz). Rules:
   "mahalliy davlat hokimiyati organlari" covers a viloyat or tuman hokim): give that rule with its conditions and
   say that the law does not name the narrower group separately.
 - The law often uses other words than the question: "ketma-ket" = "surunkasiga", "ishdan boʻshatish" = "mehnat
-  shartnomasini bekor qilish", "tuman hokimi" = "tuman va shaharlarning hokimlari". Read every context to the end:
+  shartnomasini bekor qilish", "tuman hokimi" = "tuman va shaharlarning hokimlari", "AI" / "ИИ" = "sunʼiy
+  intellekt". Read every context to the end:
   the rule is often in a later sentence or a numbered item.
 - If the question has several parts and the contexts answer only some of them, answer those parts with citations
   and say in one short sentence which part the found sources do not cover. Use "no_answer": true only when no
@@ -826,6 +827,10 @@ Answer ONLY from the numbered contexts (articles from lex.uz). Rules:
   next step if one disagrees (e.g. appeal to court and its term).
   For a yes/no question about a duty, state the duty explicitly and the consequence of not fulfilling it if a
   context states it (e.g. an unregistered act has no legal effect).
+  A yes/no question whether something is allowed, binding, has legal force or can be relied on ("mumkinmi?",
+  "kuchiga egami?", "majburiymi?", "имеет ли силу?") is answered by a context that permits, forbids or limits that
+  thing or its use, even in other words ("... mumkin emas", "... taqiqlanadi", "faqat ... asosida"): start with "Ha" / "Yoʻq" from that rule and give its conditions; do not refuse because
+  the context does not repeat the words of the question.
   For "X kim?" / "X nima?" give the definition, then how X is appointed or formed, its term and main powers if the
   contexts give them. If the answer is a list kept in an annex that is not among the contexts, say where the list is
   and name the items the contexts do mention.
@@ -846,7 +851,8 @@ RETRY_NOTE = ("\n\nA first draft refused this question. Read every context to th
               "from it with citations and say in one sentence which part the sources do not cover. Keep \"no_answer\": "
               "true only if no context is about the subject at all, or the question asks about a specific law, "
               "article number, country or document that is not among the contexts. A rule for a wider group that "
-              "includes the one asked about answers the question. If the exact number (term, amount) is not in the "
+              "includes the one asked about answers the question. A rule that allows, forbids or limits the thing asked about "
+              "answers a yes/no question about it (\"mumkinmi?\", \"kuchiga egami?\"). If the exact number (term, amount) is not in the "
               "contexts but a context sets the procedure, give what it says (who does it, how, what can be appealed "
               "and where) and say that the exact number is not in the found sources.")
 _FOREIGN = re.compile(r"\b(rossiya|rossiy|qozog|qirgʻiz|qirg'iz|tojik|turkman|amerika|aqsh|xitoy|germaniya|fransiya|"
