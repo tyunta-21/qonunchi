@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.17"
+PIPELINE_VERSION = "0.3.18"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -375,20 +375,95 @@ def full_text_amending(lang):
     return _full[lang]
 
 
+# ---------------------------------------------------------------- стратегии, концепции и программы
+# «Taraqqiyot strategiyasi 2022–2026?», «Suv xoʻjaligini rivojlantirish konsepsiyasi»: документ узнаём по словам перед
+# strategiyasi / konsepsiyasi / dasturi, с кавычками и без. Засчитываем только акт о самой программе («... strategiyasi
+# toʻgʻrisida», «... konsepsiyasini tasdiqlash»), а не о её исполнении («... strategiyasini 2024-yilda amalga oshirish»).
+_PROG = r"(?:strategiya|konsepsiya|dastur)(?:si|i)?(?:ni|ning|ga|da|dan)?"
+_PROG_SELF = re.compile(r"\b(strategiya|konsepsiya|dastur)(?:si|i)?(?: togrisida| haqida|ni tasdiqlash)\b")
+_PROG_MAX_WORDS = 8      # столько слов перед видом документа могут быть его названием
+_PROG_MAX_DOCS = 2       # подходит больше документов: название слишком общее, документ не узнан
+
+
+def _plain(text):
+    return " ".join(re.sub(r"[^\w ]", " ", norm(text or "")).split())
+
+
+def _program_mentions(question):
+    """[(слова названия, вид, в кавычках ли, годы, кусок вопроса)] для стратегий, концепций и программ в вопросе."""
+    out = []
+    years = r"(?:\W{0,3}(?:19|20)\d\d(?:\s*[-–—]\s*(?:19|20)\d\d)?(?:\W?yil\w*)?)?"
+    quoted = re.compile(r"[«\"“„]([^»\"”“]{4,160})[»\"”“]\s*(" + _PROG + r")\b" + years, re.I)
+    plain = re.compile(r"((?:[\w'ʻʼ‘’`–—-]+\s+){1,%d})(" % _PROG_MAX_WORDS + _PROG + r")\b" + years, re.I)
+    for m in list(quoted.finditer(question)) or list(plain.finditer(question)):
+        kind = re.match(r"strategiya|konsepsiya|dastur", m.group(2).lower()).group()
+        out.append((_plain(m.group(1)).split(), kind, m.re is quoted,
+                    set(re.findall(r"\b(?:19|20)\d\d\b", m.group(0))), m.group(0)))
+    return out
+
+
+def _quoted_names(question, programs):
+    """Названия в кавычках, кроме названий программ: их ищет _named_programs."""
+    for m in programs:
+        question = question.replace(m[4], " ")
+    return re.findall(r"[«\"“„]([^»\"”“]{4,160})[»\"”“]", question)
+
+
+def _last_word(before):
+    """Последнее слово названия перед видом документа, без «2022-2026-yillarga moʻljallangan»."""
+    rest = [w for w in before if not w.isdigit() and not w.startswith(("yil", "moljallangan"))]
+    return rest[-1] if rest else ""
+
+
+def _named_programs(question, titles):
+    """Ключи документов из titles [(key, norm(title))], которые утвердили названную в вопросе программу."""
+    found = []
+    for words, kind, quoted, years, _ in _program_mentions(question):
+        own = []
+        for key, title in titles:
+            tt = _plain(title)
+            m = _PROG_SELF.search(tt)
+            if m and m.group(1) == kind and (all(y in tt for y in years) or not re.search(r"\b(19|20)\d\d\b", tt)):
+                own.append((key, title, tt[:m.start()].split()))
+        if quoted:      # название в кавычках должно совпасть целиком: «Oʻzbekiston–2030» — не «Raqamli Oʻzbekiston–2030»
+            hits = []
+            for key, title, before in own:
+                inner = [_plain(x) for x in re.findall(r"[«\"“„]([^»\"”“]+)[»\"”“]", title)]
+                name = " ".join(words)
+                if name in inner or (not inner and f" {name} " in " " + " ".join(before) + " "):
+                    hits.append(key)
+            found += hits if len(hits) <= _PROG_MAX_DOCS else []
+            continue
+        asked = " ".join(words)
+        # у программы есть имя в кавычках («Raqamli Oʻzbekiston–2030»): в вопросе должно быть оно целиком, без года
+        full = {key: re.sub(r"\W*\b(19|20)\d\d\b", "", _plain(m.group(1))) for key, title, _ in own
+                for m in [re.search(r"[«\"“„]([^»\"”“]+)[»\"”“]\s*(milliy )?" + kind, title)] if m}
+        own = [o for o in own if full.get(o[0], "") in asked]
+        words = [w for w in words if not w.isdigit() and not w.startswith("yil") and len(w) > 2]
+        for i in range(len(words)):      # впереди могут быть слова вопроса: отбрасываем их по одному
+            stems = [w[: max(4, len(w) - 2)] for w in words[i:]]
+            hits = [(len(before), key) for key, _, before in own
+                    if all(any(b.startswith(t) for b in before) for t in stems)
+                    and (len(stems) > 1 or _last_word(before).startswith(stems[0]))]
+            if hits:
+                if len(hits) <= _PROG_MAX_DOCS:
+                    found += [key for _, key in sorted(hits)]
+                break
+    return list(dict.fromkeys(found))
+
+
 def named_docs(question, lang):
     """Номера действующих документов, названных в вопросе: название в кавычках «...» или «<слова> kodeksi/qonuni»."""
     qn = _abbr(question)
-    # «X» strategiyasi / konsepsiyasi / dasturi: вид документа после кавычек — тоже часть названия
-    names = [m.group(1) + (" " + m.group(2)[:7] if m.group(2) else "")
-             for m in re.finditer(r"[«\"“„]([^»\"”“]{4,160})[»\"”“]\s*(strategiya\w*|konsepsiya\w*|dastur\w*|"
-                                  r"стратеги\w*|концепци\w*|программ\w*)?", question, re.I)]
+    programs = _program_mentions(question)
+    names = _quoted_names(question, programs)
     names += [m.group(1) for m in re.finditer(r"([\w\- ]{3,80}?)\s+(kodeksi|kodeks|qonuni|qonun|кодекс\w*)\b", qn)]
     # Спрашивают «...gi Qonun?» — значит, нужен закон, а не указ или приказ с теми же словами в названии.
     # Многие законы есть в базе только как «“X toʻgʻrisida”gi Qonuniga oʻzgartish... kiritish haqida»: в таком
     # акте полный текст закона, поэтому он лучше постановления, где слова названия просто встречаются.
     want_law = bool(re.search(r"\b(qonun|kodeks|закон|кодекс)|[»\"”]\s*gi\b", qn))
     lead = re.compile(r"^[\W_]*(ozbekiston respublikasi(ning)? )?[\W_]*")
-    found = []
+    found = _named_programs(question, [(t[0], t[1]) for t in _doc_titles(lang) if not t[3]]) if programs else []
     for name in names:
         ts = [t[: max(4, len(t) - 2)] for t in _name_terms(name)]
         if not ts:
@@ -436,10 +511,14 @@ def named_inactive(question, lang, active_named=()):
     «Suv va suvdan foydalanish qonuni?» (закон заменён Водным кодексом). Берём его, только если в вопросе есть год
     этого документа, или спрашивают о статусе, или действующего закона с таким названием нет."""
     qn = _abbr(question)
-    # «X» strategiyasi / konsepsiyasi / dasturi: вид документа после кавычек — тоже часть названия
-    names = [m.group(1) + (" " + m.group(2)[:7] if m.group(2) else "")
-             for m in re.finditer(r"[«\"“„]([^»\"”“]{4,160})[»\"”“]\s*(strategiya\w*|konsepsiya\w*|dastur\w*|"
-                                  r"стратеги\w*|концепци\w*|программ\w*)?", question, re.I)]
+    programs = _program_mentions(question)
+    if programs:     # действующая программа с этим названием важнее утратившей силу
+        old = [(t[0], t[1]) for t in _inactive_titles(lang) if not t[3]]
+        both = _named_programs(question, old + [(t[0], t[1]) for t in _doc_titles(lang) if not t[3]])
+        found = [k for k in both if k in {t[0] for t in old}]
+        if found and not active_named:
+            return found[:1]
+    names = _quoted_names(question, programs)
     names += [m.group(1) for m in re.finditer(r"([\w\- ]{3,80}?)\s+(kodeksi|kodeks|qonuni|qonun|кодекс\w*)\b", qn)]
     years = set(re.findall(r"\b(19\d\d|20\d\d)\b", question)) - set(re.findall(r"[-–—]\s*(\d{4})\b", question))
     has_active_law = any((db.doc(k, lang) or {"form": ""})["form"] in LAW_FORMS for k in active_named)
@@ -449,21 +528,17 @@ def named_inactive(question, lang, active_named=()):
         ts = [t[: max(4, len(t) - 2)] for t in _name_terms(name)]
         if not ts:
             continue
-        prog = bool(re.search(r"\b(strateg|konsep|dastur|стратег|концеп|програм)", name, re.I))
         best = []
         for key, title, form, amending, n_art, year in _inactive_titles(lang):
             tt = re.sub(r"[^\w ]", " ", title)
             if not all(t in tt for t in ts):
                 continue
             extra = len(_name_terms(title)) - len(ts)
-            if form in LAW_FORMS:
-                if n_art < 5:
-                    continue
-            elif not (prog and extra <= 1):   # указ или постановление — только стратегия/концепция с почти тем же названием
+            if form not in LAW_FORMS or n_art < 5:      # указы и постановления — только через _named_programs
                 continue
             if years and year not in years:
                 continue
-            if not (years or ask_status or not has_active_law or form not in LAW_FORMS):
+            if not (years or ask_status or not has_active_law):
                 continue
             best.append((amending or 0, extra, -n_art, key))
         best.sort()
@@ -504,7 +579,10 @@ def is_overview(question, keys, lang):
     """Вопрос только о самом документе («...gi Qonun?», «Soliq kodeksi?»): кроме названия, почти нет слов."""
     if not keys:
         return False
-    q = re.sub(r"[«\"“„][^»\"”“]*[»\"”“]", " ", question)
+    q = question
+    for m in _program_mentions(question):
+        q = q.replace(m[4], " ")
+    q = re.sub(r"[«\"“„][^»\"”“]*[»\"”“]", " ", q)
     q = re.sub(r"[\w\- ]{3,80}?\s+(kodeksi|kodeks|qonuni|qonun)\b", " ", _abbr(q))
     rest = [w for w in terms(q) if w not in ("gi", "qonu", "qonun", "kodek", "amald", "nima", "deyd", "strat")]
     return len(rest) <= 1
@@ -1136,9 +1214,13 @@ def answer_item(item, opts):
             old_docs = [] if opts.get("as_of_date") else named_inactive(q_search, lang, named)
             if old_docs:
                 d = db.doc(old_docs[0], lang)
+                new = db.articles_by_ids([i for i in [replaced_by(old_docs[0], lang)] if i])
+                new = db.doc(new[0]["key"], lang) if new else None
                 user += (f"\n\nThe question names a document that is NOT in force: {d['title']} ({_doc_meta(d)}; "
                          f"{d['status_warning'] or 'kuchini yoʻqotgan'}). Say clearly that it is not in force and since "
                          f"when, cite it, and name the act in force on this subject if a context shows it."
+                         + (f" It was repealed by: {new['title']} ({_doc_meta(new)}); name that act and say what it "
+                            f"approved instead, if its context shows it." if new else "")
                          + ("" if _STATUS_Q.search(question) or _yes_no(question) else
                             " The question is not a yes/no question: do not start with \"Yoʻq\" / \"Нет\"; "
                             "first name that document (number, date) and what it is about, then say it is not in "
