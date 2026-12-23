@@ -11,3 +11,5 @@ eval/lex100_graded.csv
 mlflow.db
 mlartifacts/
 mlruns/
+tools/lexuz/data*/
+tools/lexuz/raw*/

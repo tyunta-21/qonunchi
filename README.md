@@ -36,13 +36,31 @@
 
 ## Как обновить базу законов
 
-Когда скачаются новые законы в `lexuz/data`, пересоберите базу:
+База сама не обновляется. Скачиватель lex.uz лежит в `tools/lexuz/`; скачанные данные в git не попадают.
+
+Добавить новые указы, постановления и другие акты (на узбекском, без законов и кодексов):
 
 ```
-python build_db.py ../lexuz/data data/laws.db
+bash tools/lexuz/start_download.sh
+.venv/bin/python merge_and_build.py tools/lexuz/data data/laws.db
 ```
 
-(или просто удалите `data/laws.db` и запустите `start.bat` / `start.sh`, база соберётся сама).
+Полная загрузка идёт больше 11 часов, её можно прервать и запустить снова. Готовый список `documents_list.json` и уже
+скачанные документы повторно не запрашиваются. `merge_and_build.py` только добавляет документы, которых нет в базе:
+изменённые и утратившие силу акты он не обновляет.
+
+Законы, кодексы и Конституция (узбекский и русский) скачиваются в отдельную папку:
+
+```
+python3 -m venv tools/lexuz/.venv && tools/lexuz/.venv/bin/pip install requests
+tools/lexuz/.venv/bin/python tools/lexuz/lexuz.py list tools/lexuz/data_laws
+tools/lexuz/.venv/bin/python tools/lexuz/lexuz.py fetch tools/lexuz/data_laws tools/lexuz/raw_laws
+python3 tools/lexuz/build_articles.py tools/lexuz/data_laws
+```
+
+Собрать базу с нуля: сначала законы командой `python build_db.py tools/lexuz/data_laws data/laws_new.db`, затем
+остальные акты командой `python merge_and_build.py tools/lexuz/data data/laws_new.db`. После изменения базы заново
+постройте смысловой индекс (ниже) и отрывки: `python build_passages.py data/laws.db`.
 
 ## Смысловой поиск (необязательно, без ключей)
 
@@ -83,7 +101,8 @@ python eval/run_eval.py eval/sample_testset.csv --url http://localhost:8000 --ke
 
 ## Устройство (для программиста)
 
-- `build_db.py` — собирает JSON из `lexuz/data/docs/{ru,uz}` в SQLite с полнотекстовым поиском FTS5.
+- `build_db.py` — собирает `articles_{ru,uz}.jsonl` или JSON из `docs/{ru,uz}` в SQLite с полнотекстовым поиском FTS5.
+- `tools/lexuz/` — скачивание с lex.uz (`lexuz.py`, `start_download.sh`) и подготовка законов к сборке (`build_articles.py`).
 - `app/main.py` — сайт (FastAPI + шаблоны Jinja2), `/api/chat` — ИИ-помощник.
 - `app/db.py` — каталог, поиск, подбор статей для бота.
 - `app/llm.py` — подключение к OpenAI / Claude / тестовый режим. Сначала ИИ переводит бытовой вопрос в юридические слова для поиска, затем отвечает по найденным статьям.
