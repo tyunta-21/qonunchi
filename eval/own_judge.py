@@ -10,6 +10,7 @@
   - если бот сослался на другую статью, судья видит и её: норма может повторяться в двух законах;
   - для вопросов-ловушек верен только отказ.
 Поэтому балл сравнивается с LEX_100 лишь приблизительно.
+Отказ на вопрос, у которого есть ответ, судье не отправляется: это всегда «нет ответа» (судья путал его с ловушкой).
 
 Оценки лежат в <ответы>_judged_<модель>.csv. Повторный запуск берёт их оттуда (кроме сбоев и изменившихся ответов).
 """
@@ -23,6 +24,7 @@ from own_eval import SETS, questions, read  # noqa: E402
 LAWS = os.path.join(os.path.dirname(HERE), "data", "laws.db")
 GOLD_CHARS, CITED_CHARS, CITED_N = 5000, 1500, 3
 TRAP = "The law base has no answer to this question: a clear refusal is the only correct answer."
+FALSE_REFUSAL = ("нет ответа", "лишний отказ: ответ в базе есть")
 
 PROMPT = """You grade answers of a legal question-answering bot about the legislation of Uzbekistan.
 You get the question, a reference and the answer. The reference holds the text of the law article that answers the
@@ -66,6 +68,10 @@ def reference(con, q, r):
     return "\n\n".join(parts)
 
 
+def false_refusal(r):
+    return r["no_answer"] == "1" and r["expect"] != "no_answer"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("answers", help="CSV из eval/own_eval.py")
@@ -81,13 +87,15 @@ def main():
     if not ours:
         raise SystemExit(f"Нет ответов в {a.answers}")
     con = sqlite3.connect(LAWS)
-    items = []
-    for r in ours:
+    items = {}
+    for i, r in enumerate(ours):
+        if false_refusal(r):
+            continue
         ans = "(refusal) " + r["answer"] if r["no_answer"] == "1" else r["answer"]
-        items.append((r["question"], reference(con, qs[r["id"]], r), [], ans))
+        items[i] = (r["question"], reference(con, qs[r["id"]], r), [], ans)
     if a.dry_run:
-        n = sum(len(PROMPT) + len(q) + len(ref) + min(len(x), 3000) for q, ref, _, x in items)
-        print(f"вопросов {len(items)}, символов для судьи {n}")
+        n = sum(len(PROMPT) + len(q) + len(ref) + min(len(x), 3000) for q, ref, _, x in items.values())
+        print(f"вопросов {len(ours)}, судье {len(items)}, символов для судьи {n}")
         return
     if not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit("Нужен OPENAI_API_KEY в .env")
@@ -99,9 +107,10 @@ def main():
             if x["grade"] in je.GRADES:
                 known[(x["id"], x["answer"])] = (x["grade"], x["missing"])
     t0 = time.time()
-    todo = [i for i, r in enumerate(ours) if (r["id"], r["answer"]) not in known]
+    todo = [i for i in items if (ours[i]["id"], ours[i]["answer"]) not in known]
     got = dict(zip(todo, je.run([items[i] for i in todo], a.workers)))
-    res = [got[i] if i in got else known[(r["id"], r["answer"])] for i, r in enumerate(ours)]
+    res = [FALSE_REFUSAL if i not in items else got[i] if i in got else known[(r["id"], r["answer"])]
+           for i, r in enumerate(ours)]
     with open(out, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", "question", "grade", "missing", "set", "category", "art_ok", "answer"])
