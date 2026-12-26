@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.18"
+PIPELINE_VERSION = "0.3.19"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -23,6 +23,7 @@ RATE_PER_SEC = float(os.environ.get("RAG_RATE_PER_SEC", "5"))
 _search_pool = cf.ThreadPoolExecutor(max_workers=10)
 GEN_CONTEXTS = 8                     # сколько статей видит модель
 MAX_CTX_CHARS = 3500
+FULL_CTX_CHARS = 4500                # статья чуть длиннее предела отдаётся целиком: вырезка потеряла бы середину
 API_DB = os.environ.get("API_DB_PATH", os.path.join(os.path.dirname(db.DB_PATH), "api.db"))
 TZ = dt.timezone(dt.timedelta(hours=5))
 LANGS = ("uz-Latn", "uz-Cyrl", "ru")
@@ -194,6 +195,57 @@ def _rewrite(question, lang):
         with _lock:
             c = _store(); c.execute("INSERT OR REPLACE INTO rewrites VALUES(?,?)", (k, text)); c.commit(); c.close()
     return text, usage
+
+
+# Составной вопрос («X qancha va Y qanday?»): один общий запрос находит статьи только про одну часть. Если вопрос похож
+# на составной, ИИ делит его на самостоятельные части, и каждая ищется отдельно (см. retrieve_parts).
+PARTS_MAX = 3
+PARTS_PROMPT = """Ты помогаешь искать статьи в базе законов Узбекистана. Определи, спрашивает ли пользователь о двух или
+трёх разных вещах, ответы на которые в законах стоят в разных статьях.
+Если да, напиши каждую часть отдельной строкой на языке «{lang}»: 3–10 слов, юридическими терминами, как в заголовках
+статей. Каждая строка понятна сама по себе: вместо «bu», «unga», «это» назови сам предмет. Не добавляй того, о чём не
+спрашивали. Возраст пиши словами, как в законе («14 yosh» — «oʻn toʻrt yosh»).
+Пример. Вопрос: «Merosni qancha muddatda qabul qilish kerak va buning uchun qayerga boriladi?»
+merosni qabul qilish muddati
+merosni qabul qilish toʻgʻrisida notariusga ariza berish
+Если вопрос об одном предмете, а «va» или «и» просто соединяет слова одного понятия («huquq va majburiyatlar»,
+«jismoniy va yuridik shaxslar»), напиши только цифру 1.
+Только строки, без номеров и пояснений."""
+_PARTS_VER = hashlib.sha256(PARTS_PROMPT.encode()).hexdigest()[:8]
+_JOIN = re.compile(r"\w\W+(?:va|hamda|и|а также)\s+\w|\?\s*\w", re.I)
+
+
+def _maybe_compound(question):
+    """Грубый и дешёвый признак составного вопроса; решает ИИ. «va» внутри названия в кавычках не считается."""
+    return bool(_JOIN.search(re.sub(r"[«\"“„][^»\"”“]*[»\"”“]", " ", question or "")))
+
+
+def _parse_parts(text):
+    lines = [re.sub(r"^\s*(?:[-•*]|\d+[.)])\s*", "", x).strip() for x in (text or "").splitlines()]
+    lines = list(dict.fromkeys(x[:200] for x in lines if len(terms(x)) > 1))
+    return lines[:PARTS_MAX] if len(lines) > 1 else []
+
+
+def _split(question, lang):
+    """Части составного вопроса (или пусто). Шаг необязательный: при сбое ИИ ищем одним запросом, как раньше."""
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    if llm.PROVIDER == "mock" or not _maybe_compound(question):
+        return [], usage
+    k = hashlib.sha256(f"parts|{llm.PROVIDER}|{lang}|{question}|{_PARTS_VER}".encode()).hexdigest()
+    with _lock:
+        c = _store(); r = c.execute("SELECT v FROM rewrites WHERE k=?", (k,)).fetchone(); c.close()
+    if r:
+        return _parse_parts(r[0]), usage
+    try:
+        sysmsg = PARTS_PROMPT.format(lang="русский" if lang == "ru" else "узбекский, латиница")
+        text, usage = _llm_text(sysmsg, "Вопрос: " + question, small=True, max_out=250)
+    except Exception as e:
+        print("split error:", repr(e))
+        return [], usage
+    if text.strip():
+        with _lock:
+            c = _store(); c.execute("INSERT OR REPLACE INTO rewrites VALUES(?,?)", (k, text)); c.commit(); c.close()
+    return _parse_parts(text), usage
 
 
 # Слова-признаки «специальной» нормы (особая категория людей). Если в вопросе такой категории нет,
@@ -452,8 +504,14 @@ def _named_programs(question, titles):
     return list(dict.fromkeys(found))
 
 
+# «eski Mehnat kodeksi»: слово «eski» не входит в название, а говорит, что спрашивают об утратившем силу документе
+_OLD_Q = re.compile(r"\b(eski|sobiq|avvalgi|oldingi|стар(?:ый|ого|ому|ом)|прежн(?:ий|его|ему|ем))\s+(?=(?:\w+[ -]){0,4}?"
+                    r"(?:kodeks|qonun|кодекс|закон))", re.I)
+
+
 def named_docs(question, lang):
     """Номера действующих документов, названных в вопросе: название в кавычках «...» или «<слова> kodeksi/qonuni»."""
+    question = _OLD_Q.sub("", question)
     qn = _abbr(question)
     programs = _program_mentions(question)
     names = _quoted_names(question, programs)
@@ -509,7 +567,10 @@ def _inactive_titles(lang):
 def named_inactive(question, lang, active_named=()):
     """Закон или кодекс, утративший силу, который назван в вопросе: «1995-yilgi Mehnat kodeksi hozir amaldami?»,
     «Suv va suvdan foydalanish qonuni?» (закон заменён Водным кодексом). Берём его, только если в вопросе есть год
-    этого документа, или спрашивают о статусе, или действующего закона с таким названием нет."""
+    этого документа, или его назвали старым («eski Soliq kodeksida»), или спрашивают о статусе, или действующего закона
+    с таким названием нет."""
+    old_word = bool(_OLD_Q.search(question))
+    question = _OLD_Q.sub("", question)
     qn = _abbr(question)
     programs = _program_mentions(question)
     if programs:     # действующая программа с этим названием важнее утратившей силу
@@ -519,10 +580,12 @@ def named_inactive(question, lang, active_named=()):
         if found and not active_named:
             return found[:1]
     names = _quoted_names(question, programs)
-    names += [m.group(1) for m in re.finditer(r"([\w\- ]{3,80}?)\s+(kodeksi|kodeks|qonuni|qonun|кодекс\w*)\b", qn)]
+    tail = r"\w*" if old_word else ""      # «eski kodeksida», «eski kodeksidagi»
+    names += [m.group(1) for m in
+              re.finditer(r"([\w\- ]{3,80}?)\s+(kodeksi|kodeks|qonuni|qonun|кодекс\w*)" + tail + r"\b", qn)]
     years = set(re.findall(r"\b(19\d\d|20\d\d)\b", question)) - set(re.findall(r"[-–—]\s*(\d{4})\b", question))
     has_active_law = any((db.doc(k, lang) or {"form": ""})["form"] in LAW_FORMS for k in active_named)
-    ask_status = bool(_STATUS_Q.search(qn))
+    ask_status = old_word or bool(_STATUS_Q.search(qn))
     out = []
     for name in names:
         ts = [t[: max(4, len(t) - 2)] for t in _name_terms(name)]
@@ -644,30 +707,55 @@ def _passage_row(r, start, end):
     return d
 
 
+HEAD_CHARS = 900       # сколько знаков начала длинной статьи всегда видит модель
+
+
+def _cut(text, limit):
+    """Начало текста не длиннее limit: по границе абзаца, а если первый абзац длиннее — по границе слова."""
+    if len(text) <= limit:
+        return text
+    i = text.rfind("\n", 1, limit + 1)
+    return text[:i] if i > 0 else text[:max(text.rfind(" ", 1, limit + 1), 1)]
+
+
 def _best_window(r, ts):
-    """Для статьи длиннее MAX_CTX_CHARS: кусок по абзацам, где больше всего слов вопроса (вместо первых знаков)."""
-    text = r["text"] or ""
-    if len(text) <= MAX_CTX_CHARS or not ts:
+    """Для статьи длиннее MAX_CTX_CHARS: её начало (общее правило, первые пункты списка) и кусок по абзацам, где больше
+    всего слов вопроса. Если такой кусок ничего не добавляет к первым знакам статьи, остаются первые знаки."""
+    if len(r["text"] or "") <= MAX_CTX_CHARS or not ts:
         return r
-    paras, pos = [], 0
-    for p in text.split("\n"):
+    text = clean(r["text"])      # служебные пометки модель не видит, места они не занимают
+    if len(text) <= FULL_CTX_CHARS:
+        return r
+    head = _cut(text, HEAD_CHARS).rstrip() if r["article"] else ""      # у постановления одним куском начало — преамбула
+    room = MAX_CTX_CHARS - len(head) - 10       # 10 — на «…» между началом и куском
+    paras, pos = [], len(head)
+    for p in text[len(head):].split("\n"):
         paras.append((pos, pos + len(p), norm(p))); pos += len(p) + 1
+    in_head = {w for w in ts if w in norm(head)}
     best, best_sc = None, -1.0
     for i in range(len(paras)):
-        j, sc, seen = i, 0.0, set()
-        while j < len(paras) and paras[j][1] - paras[i][0] <= MAX_CTX_CHARS - 300:
-            seen |= {w for w in ts if w in paras[j][2]}
+        j, seen = i, set(in_head)
+        while j < len(paras) and (j == i or paras[j][1] - paras[i][0] <= room):
+            seen |= {w for w in ts if w in paras[j][2][:room]}
             j += 1
         sc = len(seen) - 0.001 * i          # при равенстве — более раннее начало
-        if j > i and sc > best_sc:
+        if sc > best_sc:
             best, best_sc = (paras[i][0], paras[j - 1][1]), sc
     first = {w for w in ts if w in norm(text[:MAX_CTX_CHARS])}
-    if not best or best[0] == 0 or best_sc <= len(first):
+    if not best or best_sc <= len(first):
         return r
+    i = next(n for n, p in enumerate(paras) if p[0] == best[0])
+    while i > 0 and best[1] - paras[i - 1][0] <= room:      # кусок у конца статьи: добираем абзацы перед ним
+        i -= 1
+        best = (paras[i][0], best[1])
+    part = _cut(text[best[0]:best[1]].strip(), room)
     d = dict(r)
-    d["text"] = passages.window(text, best[0], best[1], MAX_CTX_CHARS - 200)
-    d["parts"] = None
+    d["parts"] = None    # номера частей к вырезке не относятся
+    d["text"] = (head + ("\n… " if text[len(head):best[0]].strip() else "\n") + part
+                 + (" …" if best[0] + len(part) < len(text) - 1 else "")).strip()
     return d
+
+
 # Приложения («ushbu Qonunning 1-ilovasida koʻrsatilgan …») в базе приклеены к последней статье закона: таблица
 # за таблицей после её текста. Сама последняя статья («kuchga kirishi») в поиск не попадает, поэтому модель видела
 # только ссылку на приложение без списка. Приложение N = N-я таблица (строка с «T/r» или «№»); берём его, только
@@ -741,7 +829,8 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
     named = named_docs(question, lang)
     hinted |= set(named)
     intro = {}
-    if is_overview(question, named, lang):      # «...gi Qonun?» — первые статьи документа (maqsad, qonunchilik)
+    # «...gi Qonun?» — первые статьи документа (maqsad, qonunchilik); «eski ... kodeksi» — не обзор действующего кодекса
+    if not _OLD_Q.search(question) and is_overview(question, named, lang):
         for key in named[:1]:
             arts = [a for a in db.articles(key, lang) if a["article"]] or db.articles(key, lang)[:1]
             arts.sort(key=lambda a: int(re.match(r"\d+", a["article"]).group()) if re.match(r"\d+", a["article"] or "") else 9999)
@@ -857,6 +946,28 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
     return top[:k], len(cands)
 
 
+def _interleave(lists, k):
+    """Лучшие статьи каждого списка по очереди, без повторов, всего k."""
+    out, seen = [], set()
+    for i in range(max((len(x) for x in lists), default=0)):
+        for x in lists:
+            if i < len(x):
+                r = x[i][2]
+                key = (r["id"], r.get("_annex") if isinstance(r, dict) else None)
+                if key not in seen:
+                    seen.add(key); out.append(x[i])
+    return out[:k]
+
+
+def retrieve_parts(question, lang, rewritten, parts, k, as_of=None, orig_rows=None):
+    """Поиск по всему вопросу и, если он составной, по каждой части. Статей столько же, сколько у простого вопроса."""
+    jobs = [_search_pool.submit(retrieve, expand(p), lang, None, k, as_of) for p in parts]
+    ctxs, total = retrieve(question, lang, rewritten, k, as_of, orig_rows)
+    if not jobs:
+        return ctxs, total
+    return _interleave([ctxs] + [j.result()[0] for j in jobs], k), total
+
+
 # ---------------------------------------------------------------- модель
 GEN_SYSTEM = """You are a legal question-answering system for the legislation of the Republic of Uzbekistan.
 Answer ONLY from the numbered contexts (articles from lex.uz). Rules:
@@ -958,7 +1069,7 @@ SCHEMA = {"type": "object", "additionalProperties": False,
                              "properties": {"ref": {"type": "integer"}, "quote": {"type": "string"}}}}}}
 
 
-def _llm_text(system, user, small=False, json_mode=False, temperature=0, seed=None):
+def _llm_text(system, user, small=False, json_mode=False, temperature=0, seed=None, max_out=80):
     usage = {"input_tokens": 0, "output_tokens": 0}
     if llm.PROVIDER == "openai":
         from openai import OpenAI, BadRequestError
@@ -968,7 +1079,7 @@ def _llm_text(system, user, small=False, json_mode=False, temperature=0, seed=No
         if json_mode:
             kw["response_format"] = {"type": "json_object"}
         if small:
-            kw["max_tokens"] = 80      # ключевые слова короткие: меньше ждать
+            kw["max_tokens"] = max_out      # ключевые слова короткие: меньше ждать
         if seed is not None:
             kw["seed"] = seed
         if re.match(r"(gpt-5|o\d)", kw["model"]):   # рассуждающие модели: без temperature, свой лимит токенов
@@ -1040,7 +1151,9 @@ def _doc_meta(r):
 def _contexts_block(ctxs):
     out = []
     for i, (_, _, r) in enumerate(ctxs, 1):
-        text = clean(r["text"])[:MAX_CTX_CHARS]
+        text = clean(r["text"])
+        if len(text) > FULL_CTX_CHARS:
+            text = text[:MAX_CTX_CHARS]
         note = ("\n(Bu modda faqat qonunchilik tarkibini sanaydi: savolga javob sifatida ishlatmang.)"
                 if _BOILER.search(text) and len(text) < 600 else "")
         title = r["doc_title"]
@@ -1193,9 +1306,12 @@ def answer_item(item, opts):
         tr = time.time()
         q_search = expand(q_search)
         f_orig = _search_pool.submit(_search, q_search, lang)   # поиск по исходному вопросу идёт параллельно
+        f_parts = _search_pool.submit(_split, q_search, lang)
         rewritten, u1 = _rewrite(q_search, lang)
-        ctxs, retrieved_total = retrieve(q_search, lang, rewritten, max(top_k, GEN_CONTEXTS), opts.get("as_of_date"),
-                                         orig_rows=f_orig.result())
+        parts, u0 = f_parts.result()
+        u1 = {k: u1[k] + u0[k] for k in u1}
+        ctxs, retrieved_total = retrieve_parts(q_search, lang, rewritten, parts, max(top_k, GEN_CONTEXTS),
+                                               opts.get("as_of_date"), orig_rows=f_orig.result())
         t_ret = int((time.time() - tr) * 1000)
     except Exception as e:
         res.update(status="error", error={"code": "RETRIEVAL_FAILED", "message": str(e)[:300], "retryable": True})
@@ -1235,6 +1351,9 @@ def answer_item(item, opts):
                     user += (f"\n\nThe question asks about the document as a whole: {name} "
                              f"({_doc_meta(d)}). Name its number, date and status, then give a short overview: purpose, scope, "
                              f"main terms or principles and key provisions, each with a citation.")
+            if parts:
+                user += ("\n\nThe question has several parts. Answer each of them, each with its own citation: "
+                         + "; ".join(parts) + ".")
             text, u2 = _llm_text(GEN_SYSTEM.format(lang_name=LANG_NAME[alang]), user, json_mode=True,
                                  temperature=opts.get("temperature", 0), seed=opts.get("seed"))
             m = re.search(r"\{.*\}", text, re.S)
@@ -1331,7 +1450,7 @@ def answer_item(item, opts):
                timing={"retrieval_ms": t_ret, "rerank_ms": 0, "generation_ms": t_gen,
                        "total_ms": int((time.time() - t0) * 1000)})
     if opts.get("return_debug"):
-        res["debug"] = {"rewritten_query": rewritten, "search_query": q_search, "detected_language": language,
+        res["debug"] = {"rewritten_query": rewritten, "parts": parts, "search_query": q_search, "detected_language": language,
                         "retrieved_total": retrieved_total}
     return res
 

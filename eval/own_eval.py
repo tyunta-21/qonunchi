@@ -3,6 +3,7 @@
 
   python eval/own_eval.py --out eval/runs/own287_0.3.18_gpt-5.4-mini.csv
   python eval/own_eval.py --out ... --summary      # только цифры по готовому файлу, без ИИ
+  python eval/own_eval.py --out ... --ids compound,q023   # только составные вопросы и q023
 
 Берёт пять наборов: dev_set, final_set, holdout2_20, holdout_50, testset_100. Метрики RAG и судью не запускает.
 Каждый ответ сразу пишется в --out. Повторный запуск с тем же --out продолжает с места остановки: готовые вопросы
@@ -71,11 +72,17 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-tokens", type=int, default=2_300_000)
     ap.add_argument("--limit", type=int, default=0, help="не больше N новых вопросов (проба)")
+    ap.add_argument("--ids", default="", help="только эти вопросы, через запятую; compound = похожие на составные")
     ap.add_argument("--summary", action="store_true", help="только напечатать цифры по --out")
     a = ap.parse_args()
     qs = list(questions())
+    if a.ids:
+        from app.rag_api import _maybe_compound
+        ids = {x.strip() for x in a.ids.split(",")}
+        qs = [q for q in qs if q["id"] in ids or ("compound" in ids and _maybe_compound(q["question"]))]
     if a.summary:
-        return summary(read(a.out), len(qs))
+        want = {q["id"] for q in qs}
+        return summary([r for r in read(a.out) if r["id"] in want], len(qs))
 
     lock = open(a.out + ".lock", "w")
     try:
@@ -121,7 +128,7 @@ def main():
             tokens = res["usage"]["input_tokens"] + res["usage"]["output_tokens"]
             spent += tokens
             ctx = [{"rank": c["rank"], "doc": c["doc_id"], "article": c["article"], "title": c["doc_title"],
-                    "used": c["used_in_answer"], "text": (c.get("text") or "")[: rag_api.MAX_CTX_CHARS]}
+                    "used": c["used_in_answer"], "text": (c.get("text") or "")[: rag_api.FULL_CTX_CHARS]}
                    for c in res["contexts"]]
             row = dict(zip(COLS, [q["id"], q["question"], int(no), ans, " ".join(f"{d}#{x}" for d, x in cited), doc_ok,
                                   art_ok, "", expect, json.dumps(ctx, ensure_ascii=False), q["set"], q["category"],
