@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.21"
+PIPELINE_VERSION = "0.3.22"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -226,10 +226,11 @@ def _parse_parts(text):
     return lines[:PARTS_MAX] if len(lines) > 1 else []
 
 
-def _split(question, lang):
-    """Части составного вопроса (или пусто). Шаг необязательный: при сбое ИИ ищем одним запросом, как раньше."""
+def _split(question, lang, asked=None):
+    """Части составного вопроса (или пусто). Шаг необязательный: при сбое ИИ ищем одним запросом, как раньше.
+    asked — вопрос без добавленных синонимов: они стоят после «?», и простой вопрос с ними похож на составной."""
     usage = {"input_tokens": 0, "output_tokens": 0}
-    if llm.PROVIDER == "mock" or not _maybe_compound(question):
+    if llm.PROVIDER == "mock" or not _maybe_compound(asked or question):
         return [], usage
     k = hashlib.sha256(f"parts|{llm.PROVIDER}|{lang}|{question}|{_PARTS_VER}".encode()).hexdigest()
     with _lock:
@@ -338,14 +339,16 @@ CODE_HINTS = [
      "konstitutsiya"),
     # основная тема отрасли без названия кодекса: земля -> Yer kodeksi, брак и алименты -> Oila kodeksi
     # («yerda/yerdan» не берём: «u yerda» значит «там»)
-    (r"\byer(i|ni|ini|ga|iga|idan|lar|lari|larini|larga)?\b|\byer uchastka|земельн\w* участ|\bземл[яеиюь]\w*", "yer kodeksi"),
+    # («yer soligʻi» — это уже Soliq kodeksi, см. ниже)
+    (r"\byer(i|ni|ini|ga|iga|idan|lar|lari|larini|larga)?\b(?!\s+(va\s+[\w-]+\s+)?soli[gq])|\byer uchastka|земельн\w* участ|\bземл[яеиюь]\w*", "yer kodeksi"),
     (r"\bnikoh\w*|\bajrash\w*|\baliment\w*|\bбрак\b|\bбрака\b|развод\w*|алимент\w*", "oila kodeksi"),
     (r"mehnat kodeks|трудов\w* кодекс", "mehnat kodeksi"),
     (r"fuqarolik kodeks|гражданск\w* кодекс", "fuqarolik kodeksi"), (r"oila kodeks|семейн\w* кодекс", "oila kodeksi"),
     (r"jinoyat kodeks|уголовн(ый|ого|ом|ому) кодекс", "jinoyat kodeksi"),
     (r"jinoyat.protsessual|уголовно.процессуальн", "jinoyat-protsessual"),
     (r"mamuriy javobgarlik|административн\w* ответственност", "mamuriy javobgarlik togrisidagi kodeksi"),
-    (r"soliq kodeks|налогов\w* кодекс|\bqqs\b|qoshilgan qiymat solig|daromad solig|foyda solig|\bндс\b|\bндфл\b",
+    # любой налог, названный по имени («mol-mulk soligʻi», «yer soligʻi», «налог на имущество»)
+    (r"soliq kodeks|налогов\w* кодекс|\bqqs\b|[\w-]+ solig|\bндс\b|\bндфл\b|\bналог\w* на |н(ый|ого|ому|ом) налог",
      "soliq kodeksi"),
     (r"uy.joy kodeks|жилищн\w* кодекс", "uy-joy kodeksi"), (r"yer kodeks|земельн\w* кодекс", "yer kodeksi"),
     (r"saylov kodeks|избирательн\w* кодекс", "saylov kodeksi"), (r"bojxona|таможен", "bojxona kodeksi"),
@@ -361,9 +364,9 @@ def code_keys(question):
     if not frags:
         return set()
     if not _code_keys:
-        for r in db.conn().execute("SELECT key, title FROM docs WHERE lang='uz' AND active=1 "
-                                   "AND form IN ('Кодекс','Конституция')"):
-            _code_keys[r["key"]] = norm(r["title"])
+        # одним действием: части вопроса ищутся параллельно и не должны увидеть словарь заполненным наполовину
+        _code_keys.update({r["key"]: norm(r["title"]) for r in db.conn().execute(
+            "SELECT key, title FROM docs WHERE lang='uz' AND active=1 AND form IN ('Кодекс','Конституция')")})
     return {k for k, t in _code_keys.items() for f in frags if f in t}
 
 
@@ -696,6 +699,7 @@ def expand(q):
 
 
 SECTION_BOOST = 0.08
+_TAX_NAME = re.compile(r"([\w-]+ solig)i|(налог\w* на \w{4})")     # по norm(вопроса): «mol-mulk solig», «налог на имущ»
 PAS_K = 10            # сколько отрывков длинных документов берём в кандидаты (passages.db)
 PAS_WEIGHT = 0.8      # балл поиска лучшего отрывка относительно лучшей статьи
 PAS_PENALTY = 0.1     # отрывок постановления выигрывает у статьи закона, только если заметно лучше подходит
@@ -916,6 +920,8 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
     t_new, t_orig = terms(rewritten or ""), terms(question)
     nq = norm(question)
     topics = [norm(rep) for _, rep in EXPAND if norm(rep) in nq and len(rep) > 12]
+    # налог назван по имени: его раздел в Налоговом кодексе называется так же («XV BOʻLIM. MOL-MULK SOLIGʻI»)
+    topics += [m[1] or re.sub(r"^налог\w*", "налог", m[2]) for m in _TAX_NAME.finditer(nq)]
     scored = []
     full_amend = full_text_amending(lang)
     for r, rs in cands.values():
@@ -1324,9 +1330,9 @@ def answer_item(item, opts):
     top_k = int(opts.get("top_k") or 5)
     try:
         tr = time.time()
-        q_search = expand(q_search)
+        asked, q_search = q_search, expand(q_search)
         f_orig = _search_pool.submit(_search, q_search, lang)   # поиск по исходному вопросу идёт параллельно
-        f_parts = _search_pool.submit(_split, q_search, lang)
+        f_parts = _search_pool.submit(_split, q_search, lang, asked)
         rewritten, u1 = _rewrite(q_search, lang)
         parts, u0 = f_parts.result()
         u1 = {k: u1[k] + u0[k] for k in u1}
