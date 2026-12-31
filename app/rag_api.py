@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.20"
+PIPELINE_VERSION = "0.3.21"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -966,13 +966,11 @@ def _fuse(lists, k):
 
 
 def _keep_old_doc(ctxs, question, lang, k):
-    """Модель просят сослаться на названный в вопросе документ, утративший силу (см. answer_item). Если ни его, ни
-    отменившего его акта в списке нет, первая статья этого документа встаёт на последнее место."""
+    """Модель просят сослаться на названный в вопросе документ, утративший силу (см. answer_item). Если его в
+    списке нет, его первая статья встаёт на последнее место: в её шапке номер, дата и «kuchini yoʻqotgan». Одного
+    отменившего акта мало: он называет закон об утверждении кодекса, и модель не узнаёт в нём сам кодекс (q087)."""
     old = named_inactive(question, lang, named_docs(question, lang))
     if not old or any(r["key"] == old[0] for _, _, r in ctxs):
-        return ctxs
-    rep = replaced_by(old[0], lang)
-    if rep and any(r["id"] == rep for _, _, r in ctxs):
         return ctxs
     arts = [a for a in db.articles(old[0], lang) if a["article"]] or db.articles(old[0], lang)
     row = db.articles_by_ids([arts[0]["id"]]) if arts else []
@@ -1355,7 +1353,8 @@ def answer_item(item, opts):
                 new = db.articles_by_ids([i for i in [replaced_by(old_docs[0], lang)] if i])
                 new = db.doc(new[0]["key"], lang) if new else None
                 user += (f"\n\nThe question names a document that is NOT in force: {d['title']} ({_doc_meta(d)}; "
-                         f"{d['status_warning'] or 'kuchini yoʻqotgan'}). Say clearly that it is not in force and since "
+                         f"{d['status_warning'] or 'kuchini yoʻqotgan'}). This status is a verified fact from "
+                         f"the database: never write that the sources do not show it. Say clearly that it is not in force and since "
                          f"when, cite it, and name the act in force on this subject if a context shows it."
                          + (f" It was repealed by: {new['title']} ({_doc_meta(new)}); name that act and say what it "
                             f"approved instead, if its context shows it." if new else "")
