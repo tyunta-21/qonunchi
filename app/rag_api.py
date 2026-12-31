@@ -15,7 +15,7 @@ from . import db, semantic, llm, passages
 from .textnorm import norm, terms
 from .translit import detect, cyr_to_lat, db_lang
 
-PIPELINE_VERSION = "0.3.19"
+PIPELINE_VERSION = "0.3.20"
 SYNC_TIMEOUT = float(os.environ.get("RAG_SYNC_TIMEOUT", "110"))
 ITEM_TIMEOUT = float(os.environ.get("RAG_ITEM_TIMEOUT", "60"))
 WORKERS = int(os.environ.get("RAG_WORKERS", "10"))
@@ -275,6 +275,9 @@ def _search(q, lang):
 EXPAND = [
     (r"\bqqs\b", "qoʻshilgan qiymat soligʻi"), (r"\bндс\b", "налог на добавленную стоимость"),
     (r"\bjshds\b", "jismoniy shaxslardan olinadigan daromad soligʻi"), (r"\bндфл\b", "налог на доходы физических лиц"),
+    # «daromad soligʻi» без уточнения — налог с зарплаты и доходов людей (у организаций это foyda soligʻi)
+    (r"(?<!olinadigan )\bdaromad soli[gq]\w*", "jismoniy shaxslardan olinadigan daromad soligʻi"),
+    (r"\bподоходн\w* налог\w*", "налог на доходы физических лиц"),
     (r"\bbhm\b", "bazaviy hisoblash miqdori"), (r"\bбрв\b", "базовая расчетная величина"),
     (r"\bfhdy\b|\bzags\b|\bзагс\b", "fuqarolik holati dalolatnomalarini qayd etish organlari"),
     (r"\botpusk\w*", "mehnat taʼtili"), (r"\bdekret\w*", "homiladorlik va tugʻish taʼtili bola parvarishlash taʼtili"),
@@ -946,26 +949,45 @@ def retrieve(question, lang, rewritten, k, as_of=None, orig_rows=None):
     return top[:k], len(cands)
 
 
-def _interleave(lists, k):
-    """Лучшие статьи каждого списка по очереди, без повторов, всего k."""
-    out, seen = [], set()
-    for i in range(max((len(x) for x in lists), default=0)):
-        for x in lists:
-            if i < len(x):
-                r = x[i][2]
-                key = (r["id"], r.get("_annex") if isinstance(r, dict) else None)
-                if key not in seen:
-                    seen.add(key); out.append(x[i])
-    return out[:k]
+FUSE_K = 2             # чем меньше, тем важнее первое место в одном списке; от 0 до 5 результат одинаковый
+
+
+def _fuse(lists, k):
+    """Общий список из нескольких: сумма 1 / (FUSE_K + место). Статья, которую нашли и по всему вопросу, и по его
+    частям, стоит выше случайной статьи из одного списка, но первое место хотя бы в одном списке тоже ценится."""
+    score, item = {}, {}
+    for x in lists:
+        for i, c in enumerate(x, 1):
+            r = c[2]
+            key = (r["id"], r.get("_annex") if isinstance(r, dict) else None)
+            score[key] = score.get(key, 0.0) + 1 / (FUSE_K + i)
+            item.setdefault(key, c)
+    return [item[key] for key in sorted(score, key=lambda x: -score[x])][:k]     # при равенстве — кто раньше найден
+
+
+def _keep_old_doc(ctxs, question, lang, k):
+    """Модель просят сослаться на названный в вопросе документ, утративший силу (см. answer_item). Если ни его, ни
+    отменившего его акта в списке нет, первая статья этого документа встаёт на последнее место."""
+    old = named_inactive(question, lang, named_docs(question, lang))
+    if not old or any(r["key"] == old[0] for _, _, r in ctxs):
+        return ctxs
+    rep = replaced_by(old[0], lang)
+    if rep and any(r["id"] == rep for _, _, r in ctxs):
+        return ctxs
+    arts = [a for a in db.articles(old[0], lang) if a["article"]] or db.articles(old[0], lang)
+    row = db.articles_by_ids([arts[0]["id"]]) if arts else []
+    if not row:
+        return ctxs
+    return ctxs[:k - 1] + [(0.0, 0.0, _best_window(row[0], terms(question)))]
 
 
 def retrieve_parts(question, lang, rewritten, parts, k, as_of=None, orig_rows=None):
     """Поиск по всему вопросу и, если он составной, по каждой части. Статей столько же, сколько у простого вопроса."""
     jobs = [_search_pool.submit(retrieve, expand(p), lang, None, k, as_of) for p in parts]
     ctxs, total = retrieve(question, lang, rewritten, k, as_of, orig_rows)
-    if not jobs:
-        return ctxs, total
-    return _interleave([ctxs] + [j.result()[0] for j in jobs], k), total
+    if jobs:
+        ctxs = _fuse([ctxs] + [j.result()[0] for j in jobs], k)
+    return (ctxs if as_of else _keep_old_doc(ctxs, question, lang, k)), total
 
 
 # ---------------------------------------------------------------- модель
@@ -1360,7 +1382,8 @@ def answer_item(item, opts):
             out = json.loads(m.group(0) if m else text)
             # Второй шанс: модель отказалась, хотя статьи найдены. Новые модели отказываются слишком охотно
             # («норма сказана другими словами» = «нет ответа»). Не для ловушек: чужая страна, несуществующая статья.
-            if out.get("no_answer") and REFUSAL_RETRY and not old_docs and not _trap_like(question, ctxs):
+            # Назван старый документ: второй шанс только у составного вопроса, его другая часть — о действующем праве.
+            if out.get("no_answer") and REFUSAL_RETRY and (not old_docs or parts) and not _trap_like(question, ctxs):
                 try:
                     text2, u3 = _llm_text(GEN_SYSTEM.format(lang_name=LANG_NAME[alang]), user + RETRY_NOTE,
                                           json_mode=True, temperature=opts.get("temperature", 0), seed=opts.get("seed"))
