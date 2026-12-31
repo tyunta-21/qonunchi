@@ -68,6 +68,8 @@ def home(request: Request, lang: str):
 def catalog(request: Request, lang: str, form: str = "", status: str = "active", year: str = "", q: str = "", page: int = 1):
     ctx(request, lang)
     page = max(1, page)
+    y = db.clean_year(year)
+    year = "" if y is None else str(y)      # неверный год (?year=abc) — каталог без фильтра по году
     rows, total = db.catalog(lang, form or None, status, year or None, q or None, page)
     return tpl.TemplateResponse(request, "catalog.html", ctx(
         request, lang, rows=rows, total=total, page=page, pages=max(1, math.ceil(total / 30)),
