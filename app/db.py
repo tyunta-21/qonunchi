@@ -1,5 +1,5 @@
 """Доступ к базе законов: каталог, поиск, документ, подбор статей для бота."""
-import os, sqlite3, threading
+import os, re, sqlite3, threading
 from .textnorm import fts_query, terms, norm
 
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "..", "data", "laws.db"))
@@ -42,6 +42,12 @@ def years(lang):
         "SELECT DISTINCT year FROM docs WHERE lang=? AND year IS NOT NULL ORDER BY year DESC", (lang,))]
 
 
+def clean_year(year):
+    """Год из адреса: 1–4 цифры, иначе None (фильтр по году не применяется). ?year=abc раньше давал 500."""
+    y = str(year or "").strip()
+    return int(y) if re.fullmatch(r"[0-9]{1,4}", y) else None
+
+
 def catalog(lang, form=None, status="active", year=None, q=None, page=1, per=30):
     where, args = ["d.lang=?"], [lang]
     if form:
@@ -50,8 +56,9 @@ def catalog(lang, form=None, status="active", year=None, q=None, page=1, per=30)
         where.append("d.active=1")
     elif status == "inactive":
         where.append("d.active=0")
-    if year:
-        where.append("d.year=?"); args.append(int(year))
+    year = clean_year(year)
+    if year is not None:
+        where.append("d.year=?"); args.append(year)
     join = ""
     if q:
         fq = fts_query(q, "AND")
